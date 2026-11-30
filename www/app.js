@@ -78,10 +78,11 @@ const OfflineStore = {
 };
 
 async function neonQuery(sqlText, params = []) {
+  // No incluir 'Content-Type: application/json' para que el navegador envíe text/plain (CORS-safelisted)
+  // ya que el endpoint /sql de Neon no incluye Content-Type en Access-Control-Allow-Headers durante el preflight.
   const res = await fetch(NEON_HTTP_URL, {
     method: 'POST',
     headers: {
-      'Content-Type': 'application/json',
       'Neon-Connection-String': NEON_CONN_STR,
       'Neon-Raw-Text-Output': 'false',
       'Neon-Array-Mode': 'false',
@@ -97,25 +98,42 @@ async function neonQuery(sqlText, params = []) {
   return data.rows || [];
 }
 
-// Petición a Render con timeout corto (1.8s): si Render se durmió tras 15 min de inactividad,
+// Petición a Render con timeout de 3.5s (tolerante a latencia 5G móvil): si Render se durmió tras 15 min de inactividad,
 // no congela la pantalla 30s sino que despierta Render en segundo plano y salta directo a Neon Cloud.
-async function apiFetch(url, options = {}, timeoutMs = 1800) {
+async function apiFetch(url, options = {}, timeoutMs = 3500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...options, signal: controller.signal });
     clearTimeout(timer);
+    if (res.ok && DataService.useDirectNeon && window.location.protocol !== 'file:' && !window.Capacitor) {
+      DataService.useDirectNeon = false;
+    }
     return res;
   } catch (err) {
     clearTimeout(timer);
-    // Despertar Render silenciosamente para siguientes peticiones y activar Neon Directo al instante
-    fetch('/api/health').catch(() => {});
+    // Despertar Render silenciosamente; cuando responda, restaurar ServerAPI automáticamente
+    fetch('/api/health')
+      .then((r) => {
+        if (r && r.ok && window.location.protocol !== 'file:' && !window.Capacitor) {
+          DataService.useDirectNeon = false;
+          DataService.isOffline = false;
+          updateConnectionUI();
+        }
+      })
+      .catch(() => {});
     DataService.useDirectNeon = true;
     throw err;
   }
 }
 
+let neonSchemaReady = false;
+let neonSchemaPromise = null;
+
 async function ensureNeonSchemaDirect() {
+  if (neonSchemaReady) return;
+  if (neonSchemaPromise) return neonSchemaPromise;
+  neonSchemaPromise = (async () => {
   await neonQuery(`
     CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
@@ -276,6 +294,11 @@ async function ensureNeonSchemaDirect() {
   await neonQuery(`ALTER TABLE cash_cuts ADD COLUMN IF NOT EXISTS expenses_parking NUMERIC(10, 2) NOT NULL DEFAULT 0;`);
   await neonQuery(`ALTER TABLE cash_cuts ADD COLUMN IF NOT EXISTS expenses_total NUMERIC(10, 2) NOT NULL DEFAULT 0;`);
   await neonQuery(`ALTER TABLE cash_cuts ADD COLUMN IF NOT EXISTS free_money NUMERIC(10, 2) NOT NULL DEFAULT 0;`);
+  neonSchemaReady = true;
+  })().finally(() => {
+    neonSchemaPromise = null;
+  });
+  return neonSchemaPromise;
 }
 
 // ==========================================
@@ -1494,7 +1517,6 @@ const DataService = {
           // Fallback a Neon Directo
         }
       }
-      await ensureNeonSchemaDirect();
       const [punctual, recurring, skips] = await Promise.all([
         neonQuery(
           `SELECT id, concept, category, amount::float AS amount,
@@ -1555,25 +1577,34 @@ const DataService = {
         // Fallback inmediato a Neon Directo
       }
     }
-    await ensureNeonSchemaDirect();
-    if (expenseType === 'recurrente') {
-      const rows = await neonQuery(
-        `INSERT INTO recurring_expenses (concept, category, amount, active)
-         VALUES ($1, $2, $3, TRUE)
-         RETURNING id, concept, category, amount::float AS amount, active,
-                   (created_at AT TIME ZONE 'America/Mexico_City')::date::text AS start_date, created_at`,
-        [concept, category, amount]
-      );
-      return { type: 'recurrente', item: rows[0] };
-    } else {
-      const rows = await neonQuery(
-        `INSERT INTO expenses (concept, category, amount, expense_date, cashier_id, cashier_name)
-         VALUES ($1, $2, $3, $4::date, $5, $6)
-         RETURNING id, concept, category, amount::float AS amount,
-                   expense_date::text AS expense_date, cashier_id, cashier_name, cut_id, created_at`,
-        [concept, category, amount, expenseDate, cashierId, cashierName]
-      );
-      return { type: 'puntual', item: rows[0] };
+    try {
+      if (expenseType === 'recurrente') {
+        const rows = await neonQuery(
+          `INSERT INTO recurring_expenses (concept, category, amount, active)
+           VALUES ($1, $2, $3, TRUE)
+           RETURNING id, concept, category, amount::float AS amount, active,
+                     (created_at AT TIME ZONE 'America/Mexico_City')::date::text AS start_date, created_at`,
+          [concept, category, amount]
+        );
+        return { type: 'recurrente', item: rows[0] };
+      } else {
+        const rows = await neonQuery(
+          `INSERT INTO expenses (concept, category, amount, expense_date, cashier_id, cashier_name)
+           VALUES ($1, $2, $3, $4::date, $5, $6)
+           RETURNING id, concept, category, amount::float AS amount,
+                     expense_date::text AS expense_date, cashier_id, cashier_name, cut_id, created_at`,
+          [concept, category, amount, expenseDate, cashierId, cashierName]
+        );
+        return { type: 'puntual', item: rows[0] };
+      }
+    } catch (err) {
+      SystemLogger.log('error', 'expense_save_failed', `Fallo al guardar gasto "${concept}"`, {
+        reason: err && err.message ? err.message : 'Error desconocido',
+        expense_type: expenseType,
+        category,
+        amount,
+      });
+      throw err;
     }
   },
 
@@ -1595,7 +1626,6 @@ const DataService = {
         // Fallback inmediato a Neon Directo
       }
     }
-    await ensureNeonSchemaDirect();
     if (skip) {
       await neonQuery(
         `INSERT INTO recurring_expense_skips (recurring_id, skip_date, skipped_by)
