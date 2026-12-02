@@ -724,7 +724,6 @@ async function handleApi(req, res, urlObj) {
       const expenseIds = Array.isArray(body.expense_ids)
         ? body.expense_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0)
         : [];
-      const recurringApplied = Array.isArray(body.recurring_applied) ? body.recurring_applied : [];
 
       const rows = await query(
         `INSERT INTO cash_cuts (
@@ -770,23 +769,11 @@ async function handleApi(req, res, urlObj) {
       if (expenseIds.length > 0) {
         await query('UPDATE expenses SET cut_id = $1 WHERE id = ANY($2::int[])', [cut.id, expenseIds]);
       }
-      for (const ra of recurringApplied) {
-        const rId = Number(ra && ra.recurring_id);
-        const rDate = String((ra && ra.date) || '').slice(0, 10);
-        if (rId > 0 && rDate) {
-          await query(
-            `INSERT INTO recurring_expense_cuts (recurring_id, applied_date, cut_id)
-             VALUES ($1, $2::date, $3)
-             ON CONFLICT (recurring_id, applied_date) DO UPDATE SET cut_id = EXCLUDED.cut_id`,
-            [rId, rDate, cut.id]
-          );
-        }
-      }
 
       return sendJson(res, 201, cut);
     }
 
-    // GASTOS (RECURRENTES CON OPCIÓN A QUITAR UN DÍA + PUNTUALES DIARIOS, DIVIDIDOS EN SNACK Y ESTACIONAMIENTO)
+    // GASTOS DIARIOS (DIVIDIDOS EN SNACK Y ESTACIONAMIENTO)
     if (pathname === '/api/expenses' && method === 'GET') {
       const startDateParam = urlObj.searchParams.get('start_date');
       const endDateParam = urlObj.searchParams.get('end_date') || startDateParam;
@@ -811,51 +798,7 @@ async function handleApi(req, res, urlObj) {
         );
       }
 
-      const recurringRows = await query(
-        `SELECT id, concept, category, amount::float AS amount, active,
-                (created_at AT TIME ZONE 'America/Mexico_City')::date::text AS start_date,
-                end_date::text AS end_date, created_at
-         FROM recurring_expenses
-         WHERE active = TRUE OR end_date IS NOT NULL
-         ORDER BY id ASC`
-      );
-
-      let skipRows = [];
-      let recurringCutsRows = [];
-      if (startDateParam && endDateParam) {
-        skipRows = await query(
-          `SELECT id, recurring_id, skip_date::text AS skip_date, skipped_by, created_at
-           FROM recurring_expense_skips
-           WHERE skip_date >= $1::date AND skip_date <= $2::date`,
-          [startDateParam, endDateParam]
-        );
-        recurringCutsRows = await query(
-          `SELECT id, recurring_id, applied_date::text AS applied_date, cut_id
-           FROM recurring_expense_cuts
-           WHERE applied_date >= $1::date AND applied_date <= $2::date`,
-          [startDateParam, endDateParam]
-        );
-      } else {
-        skipRows = await query(
-          `SELECT id, recurring_id, skip_date::text AS skip_date, skipped_by, created_at
-           FROM recurring_expense_skips
-           ORDER BY skip_date DESC
-           LIMIT 300`
-        );
-        recurringCutsRows = await query(
-          `SELECT id, recurring_id, applied_date::text AS applied_date, cut_id
-           FROM recurring_expense_cuts
-           ORDER BY applied_date DESC
-           LIMIT 300`
-        );
-      }
-
-      return sendJson(res, 200, {
-        punctual: punctualRows,
-        recurring: [],
-        skips: [],
-        recurring_cuts: [],
-      });
+      return sendJson(res, 200, { punctual: punctualRows });
     }
 
     if (pathname === '/api/expenses' && method === 'POST') {
@@ -878,59 +821,13 @@ async function handleApi(req, res, urlObj) {
                    expense_date::text AS expense_date, cashier_id, cashier_name, cut_id, created_at`,
         [concept, category, amount, expenseDate, cashierId, cashierName]
       );
-      return sendJson(res, 201, { type: 'puntual', item: rows[0] });
-    }
-
-    if (pathname === '/api/expenses/recurring-skip' && method === 'POST') {
-      const body = await parseBody(req);
-      const recurringId = Number(body.recurring_id);
-      const skipDate = String(body.skip_date || '').trim();
-      const skip = Boolean(body.skip);
-      const skippedBy = String(body.skipped_by || 'General').trim();
-
-      if (!recurringId || !skipDate) {
-        return sendJson(res, 400, { error: 'Datos incompletos para omitir gasto recurrente' });
-      }
-
-      if (skip) {
-        await query(
-          `INSERT INTO recurring_expense_skips (recurring_id, skip_date, skipped_by)
-           VALUES ($1, $2::date, $3)
-           ON CONFLICT (recurring_id, skip_date) DO NOTHING`,
-          [recurringId, skipDate, skippedBy]
-        );
-      } else {
-        await query(
-          `DELETE FROM recurring_expense_skips WHERE recurring_id = $1 AND skip_date = $2::date`,
-          [recurringId, skipDate]
-        );
-      }
-      return sendJson(res, 200, { ok: true, recurring_id: recurringId, skip_date: skipDate, skipped: skip });
+      return sendJson(res, 201, { item: rows[0] });
     }
 
     const expDelMatch = pathname.match(/^\/api\/expenses\/(\d+)$/);
     if (expDelMatch && method === 'DELETE') {
       const id = Number(expDelMatch[1]);
       await query('DELETE FROM expenses WHERE id = $1', [id]);
-      return sendJson(res, 200, { ok: true });
-    }
-
-    const recDelMatch = pathname.match(/^\/api\/expenses\/recurring\/(\d+)$/);
-    if (recDelMatch && method === 'DELETE') {
-      const id = Number(recDelMatch[1]);
-      // Si se creó en un día anterior, conservar su historial hasta ayer (end_date = ayer) y dejar de aplicarlo desde hoy.
-      // Si se creó hoy mismo por error, eliminarlo completamente (end_date = NULL).
-      await query(
-        `UPDATE recurring_expenses
-         SET active = FALSE,
-             end_date = CASE
-               WHEN (created_at AT TIME ZONE 'America/Mexico_City')::date < (NOW() AT TIME ZONE 'America/Mexico_City')::date
-               THEN ((NOW() AT TIME ZONE 'America/Mexico_City')::date - INTERVAL '1 day')::date
-               ELSE NULL
-             END
-         WHERE id = $1`,
-        [id]
-      );
       return sendJson(res, 200, { ok: true });
     }
 

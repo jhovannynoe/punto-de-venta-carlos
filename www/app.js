@@ -255,41 +255,6 @@ async function ensureNeonSchemaDirect() {
   `);
 
   await neonQuery(`
-    CREATE TABLE IF NOT EXISTS recurring_expenses (
-      id SERIAL PRIMARY KEY,
-      concept TEXT NOT NULL,
-      category TEXT NOT NULL DEFAULT 'estacionamiento',
-      amount NUMERIC(10, 2) NOT NULL DEFAULT 0,
-      active BOOLEAN NOT NULL DEFAULT TRUE,
-      end_date DATE DEFAULT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await neonQuery(`ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS end_date DATE DEFAULT NULL;`);
-
-  await neonQuery(`
-    CREATE TABLE IF NOT EXISTS recurring_expense_skips (
-      id SERIAL PRIMARY KEY,
-      recurring_id INTEGER NOT NULL REFERENCES recurring_expenses(id) ON DELETE CASCADE,
-      skip_date DATE NOT NULL,
-      skipped_by TEXT DEFAULT 'General',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE(recurring_id, skip_date)
-    );
-  `);
-
-  await neonQuery(`
-    CREATE TABLE IF NOT EXISTS recurring_expense_cuts (
-      id SERIAL PRIMARY KEY,
-      recurring_id INTEGER NOT NULL REFERENCES recurring_expenses(id) ON DELETE CASCADE,
-      applied_date DATE NOT NULL,
-      cut_id INTEGER NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE(recurring_id, applied_date)
-    );
-  `);
-
-  await neonQuery(`
     CREATE TABLE IF NOT EXISTS expenses (
       id SERIAL PRIMARY KEY,
       concept TEXT NOT NULL,
@@ -1459,7 +1424,6 @@ const DataService = {
       const expenseIds = Array.isArray(payload.expense_ids)
         ? payload.expense_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0)
         : [];
-      const recurringApplied = Array.isArray(payload.recurring_applied) ? payload.recurring_applied : [];
 
       const rows = await neonQuery(
         `INSERT INTO cash_cuts (
@@ -1504,18 +1468,6 @@ const DataService = {
       if (expenseIds.length > 0) {
         await neonQuery('UPDATE expenses SET cut_id = $1 WHERE id = ANY($2::int[])', [cut.id, expenseIds]);
       }
-      for (const ra of recurringApplied) {
-        const rId = Number(ra && ra.recurring_id);
-        const rDate = String((ra && ra.date) || '').slice(0, 10);
-        if (rId > 0 && rDate) {
-          await neonQuery(
-            `INSERT INTO recurring_expense_cuts (recurring_id, applied_date, cut_id)
-             VALUES ($1, $2::date, $3)
-             ON CONFLICT (recurring_id, applied_date) DO UPDATE SET cut_id = EXCLUDED.cut_id`,
-            [rId, rDate, cut.id]
-          );
-        }
-      }
       return cut;
     } catch {
       const localCut = {
@@ -1534,7 +1486,7 @@ const DataService = {
   async getExpensesData(startDateStr, endDateStr) {
     const startParam = startDateStr || getTodayLocalISO();
     const endParam = endDateStr || startParam;
-    const fallback = OfflineStore.get(OfflineStore.KEYS.EXPENSES, { punctual: [], recurring: [], skips: [], recurring_cuts: [] });
+    const fallback = OfflineStore.get(OfflineStore.KEYS.EXPENSES, { punctual: [] });
     try {
       if (!this.useDirectNeon) {
         try {
@@ -1557,7 +1509,7 @@ const DataService = {
          ORDER BY expense_date DESC, created_at DESC`,
         [startParam, endParam]
       );
-      const data = { punctual, recurring: [], skips: [], recurring_cuts: [] };
+      const data = { punctual };
       OfflineStore.set(OfflineStore.KEYS.EXPENSES, data);
       return data;
     } catch {
@@ -1579,7 +1531,6 @@ const DataService = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            expense_type: 'puntual',
             concept,
             category,
             amount,
@@ -1601,7 +1552,7 @@ const DataService = {
                    expense_date::text AS expense_date, cashier_id, cashier_name, cut_id, created_at`,
         [concept, category, amount, expenseDate, cashierId, cashierName]
       );
-      return { type: 'puntual', item: rows[0] };
+      return { item: rows[0] };
     } catch (err) {
       SystemLogger.log('error', 'expense_save_failed', `Fallo al guardar gasto "${concept}"`, {
         reason: err && err.message ? err.message : 'Error desconocido',
@@ -1610,40 +1561,6 @@ const DataService = {
       });
       throw err;
     }
-  },
-
-  async toggleRecurringExpenseSkip(recurringId, skipDate, skip, skippedBy) {
-    if (!this.useDirectNeon) {
-      try {
-        const res = await apiFetch('/api/expenses/recurring-skip', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            recurring_id: Number(recurringId),
-            skip_date: skipDate,
-            skip: Boolean(skip),
-            skipped_by: skippedBy,
-          }),
-        });
-        if (res.ok) return res.json();
-      } catch {
-        // Fallback inmediato a Neon Directo
-      }
-    }
-    if (skip) {
-      await neonQuery(
-        `INSERT INTO recurring_expense_skips (recurring_id, skip_date, skipped_by)
-         VALUES ($1, $2::date, $3)
-         ON CONFLICT (recurring_id, skip_date) DO NOTHING`,
-        [Number(recurringId), skipDate, skippedBy]
-      );
-    } else {
-      await neonQuery(
-        `DELETE FROM recurring_expense_skips WHERE recurring_id = $1 AND skip_date = $2::date`,
-        [Number(recurringId), skipDate]
-      );
-    }
-    return { ok: true };
   },
 
   async deleteExpense(id) {
@@ -1656,29 +1573,6 @@ const DataService = {
       }
     }
     await neonQuery('DELETE FROM expenses WHERE id = $1', [Number(id)]);
-    return true;
-  },
-
-  async deleteRecurringExpense(id) {
-    if (!this.useDirectNeon) {
-      try {
-        const res = await apiFetch(`/api/expenses/recurring/${id}`, { method: 'DELETE' });
-        if (res.ok) return true;
-      } catch {
-        // Fallback inmediato a Neon Directo
-      }
-    }
-    await neonQuery(
-      `UPDATE recurring_expenses
-       SET active = FALSE,
-           end_date = CASE
-             WHEN (created_at AT TIME ZONE 'America/Mexico_City')::date < (NOW() AT TIME ZONE 'America/Mexico_City')::date
-             THEN ((NOW() AT TIME ZONE 'America/Mexico_City')::date - INTERVAL '1 day')::date
-             ELSE NULL
-           END
-       WHERE id = $1`,
-      [Number(id)]
-    );
     return true;
   },
 };
@@ -1716,7 +1610,7 @@ const state = {
   cart: [],
   sales: [],
   cashCuts: [],
-  expensesData: { punctual: [], recurring: [], skips: [] },
+  expensesData: { punctual: [] },
   showAllDaySalesInHistory: false,
   selectedCategory: 'Todos',
   collapsedCategories: {},
@@ -2781,28 +2675,8 @@ function syncHistoryPeriodInputs() {
 }
 
 // ==========================================
-// CÁLCULO DE GASTOS (RECURRENTES CON OPCIÓN A QUITAR UN DÍA + PUNTUALES DIARIOS)
+// CÁLCULO DE GASTOS DIARIOS (SNACK Y ESTACIONAMIENTO)
 // ==========================================
-function getCalendarDaysInRange(startDateStr, endDateStr) {
-  const todayStr = getTodayLocalISO();
-  const effectiveEnd = endDateStr > todayStr ? todayStr : endDateStr;
-  if (startDateStr > effectiveEnd) return [startDateStr];
-
-  const days = [];
-  const [sy, sm, sd] = startDateStr.split('-').map(Number);
-  const [ey, em, ed] = effectiveEnd.split('-').map(Number);
-  const curr = new Date(sy, sm - 1, sd);
-  const endObj = new Date(ey, em - 1, ed);
-
-  let guard = 0;
-  while (curr <= endObj && guard < 800) {
-    days.push(toLocalISODate(curr));
-    curr.setDate(curr.getDate() + 1);
-    guard++;
-  }
-  return days;
-}
-
 function computeExpensesForDateRange(startDateStr, endDateStr, options = {}) {
   const onlyOpenTurn = Boolean(options && options.onlyOpenTurn);
   const expData = state.expensesData || { punctual: [] };
@@ -2835,14 +2709,10 @@ function computeExpensesForDateRange(startDateStr, endDateStr, options = {}) {
       openPunctualIds.push(Number(p.id));
     }
     effectiveEntries.push({
-      uid: `punc-${p.id}`,
-      is_recurring: false,
       id: p.id,
       concept: p.concept,
       category: cat,
       amount: amt,
-      original_amount: amt,
-      is_skipped: false,
       cut_id: cutId,
       expense_date: dayStr,
       cashier_name: p.cashier_name || 'General',
@@ -2859,8 +2729,6 @@ function computeExpensesForDateRange(startDateStr, endDateStr, options = {}) {
     parkingCount,
     entries: effectiveEntries,
     openPunctualIds,
-    openRecurringApplied: [],
-    skipSet: new Set(),
   };
 }
 
@@ -3050,9 +2918,8 @@ function renderSalesHistory() {
         byBucket[b.key].net += saleNet;
       }
 
-      // Agregar gastos (recurrentes activos y puntuales) a su cubo de fecha correspondiente
+      // Agregar gastos a su cubo de fecha correspondiente
       for (const exp of expSummary.entries) {
-        if (exp.is_skipped) continue;
         const b = getSalePeriodBucket(`${exp.expense_date}T12:00:00`, groupBy);
         if (!byBucket[b.key]) {
           byBucket[b.key] = { label: b.label, count: 0, net: 0, expSnack: 0, expParking: 0 };
@@ -3609,7 +3476,7 @@ function showDailyCorteModal() {
     ? 'Todos los Cajeros (General)'
     : `Cajero filtrado`;
 
-  const activeExpensesList = expSummary.entries.filter((e) => !e.is_skipped);
+  const activeExpensesList = expSummary.entries;
   const expensesDetailHtml =
     activeExpensesList.length > 0
       ? `<div style="border-bottom:1px dashed #9ca3af; padding-bottom:8px; margin-bottom:8px; font-size:0.8rem;">
@@ -3736,7 +3603,6 @@ function getOpenShiftSummary() {
     openSales,
     saleIds: openSales.map((s) => Number(s.id)).filter((id) => Number.isInteger(id) && id > 0),
     expenseIds: expSummary.openPunctualIds || [],
-    recurringApplied: expSummary.openRecurringApplied || [],
     salesCount: openSales.length,
     grossSales,
     refundedTotal,
@@ -4649,7 +4515,6 @@ async function initApp() {
           note: document.getElementById('close-cut-note').value.trim(),
           sale_ids: activeCutDraft.saleIds,
           expense_ids: activeCutDraft.expenseIds || [],
-          recurring_applied: activeCutDraft.recurringApplied || [],
         });
 
         state.showAllDaySalesInHistory = false;

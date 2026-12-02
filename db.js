@@ -182,42 +182,7 @@ export async function initDatabase() {
   `);
   await query(`DELETE FROM system_logs WHERE created_at < NOW() - INTERVAL '15 days';`);
 
-  // 9. Tablas de Gastos (Recurrentes con opción a quitar un día + Gastos Diarios Puntuales, divididos en Snack y Estacionamiento)
-  await query(`
-    CREATE TABLE IF NOT EXISTS recurring_expenses (
-      id SERIAL PRIMARY KEY,
-      concept TEXT NOT NULL,
-      category TEXT NOT NULL DEFAULT 'estacionamiento',
-      amount NUMERIC(10, 2) NOT NULL DEFAULT 0,
-      active BOOLEAN NOT NULL DEFAULT TRUE,
-      end_date DATE DEFAULT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  await query(`ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS end_date DATE DEFAULT NULL;`);
-
-  await query(`
-    CREATE TABLE IF NOT EXISTS recurring_expense_skips (
-      id SERIAL PRIMARY KEY,
-      recurring_id INTEGER NOT NULL REFERENCES recurring_expenses(id) ON DELETE CASCADE,
-      skip_date DATE NOT NULL,
-      skipped_by TEXT DEFAULT 'General',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE(recurring_id, skip_date)
-    );
-  `);
-
-  await query(`
-    CREATE TABLE IF NOT EXISTS recurring_expense_cuts (
-      id SERIAL PRIMARY KEY,
-      recurring_id INTEGER NOT NULL REFERENCES recurring_expenses(id) ON DELETE CASCADE,
-      applied_date DATE NOT NULL,
-      cut_id INTEGER NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      UNIQUE(recurring_id, applied_date)
-    );
-  `);
-
+  // 9. Tabla de Gastos Diarios (divididos en Snack y Estacionamiento)
   await query(`
     CREATE TABLE IF NOT EXISTS expenses (
       id SERIAL PRIMARY KEY,
