@@ -852,15 +852,14 @@ async function handleApi(req, res, urlObj) {
 
       return sendJson(res, 200, {
         punctual: punctualRows,
-        recurring: recurringRows,
-        skips: skipRows,
-        recurring_cuts: recurringCutsRows,
+        recurring: [],
+        skips: [],
+        recurring_cuts: [],
       });
     }
 
     if (pathname === '/api/expenses' && method === 'POST') {
       const body = await parseBody(req);
-      const expenseType = body.expense_type === 'recurrente' ? 'recurrente' : 'puntual';
       const concept = String(body.concept || '').trim();
       const category = body.category === 'estacionamiento' ? 'estacionamiento' : 'snack';
       const amount = Number(body.amount || 0);
@@ -872,25 +871,14 @@ async function handleApi(req, res, urlObj) {
         return sendJson(res, 400, { error: 'Concepto y monto mayor a 0 son obligatorios' });
       }
 
-      if (expenseType === 'recurrente') {
-        const rows = await query(
-          `INSERT INTO recurring_expenses (concept, category, amount, active)
-           VALUES ($1, $2, $3, TRUE)
-           RETURNING id, concept, category, amount::float AS amount, active,
-                     (created_at AT TIME ZONE 'America/Mexico_City')::date::text AS start_date, created_at`,
-          [concept, category, amount]
-        );
-        return sendJson(res, 201, { type: 'recurrente', item: rows[0] });
-      } else {
-        const rows = await query(
-          `INSERT INTO expenses (concept, category, amount, expense_date, cashier_id, cashier_name)
-           VALUES ($1, $2, $3, $4::date, $5, $6)
-           RETURNING id, concept, category, amount::float AS amount,
-                     expense_date::text AS expense_date, cashier_id, cashier_name, cut_id, created_at`,
-          [concept, category, amount, expenseDate, cashierId, cashierName]
-        );
-        return sendJson(res, 201, { type: 'puntual', item: rows[0] });
-      }
+      const rows = await query(
+        `INSERT INTO expenses (concept, category, amount, expense_date, cashier_id, cashier_name)
+         VALUES ($1, $2, $3, $4::date, $5, $6)
+         RETURNING id, concept, category, amount::float AS amount,
+                   expense_date::text AS expense_date, cashier_id, cashier_name, cut_id, created_at`,
+        [concept, category, amount, expenseDate, cashierId, cashierName]
+      );
+      return sendJson(res, 201, { type: 'puntual', item: rows[0] });
     }
 
     if (pathname === '/api/expenses/recurring-skip' && method === 'POST') {
