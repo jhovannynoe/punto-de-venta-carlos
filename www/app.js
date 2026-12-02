@@ -3620,16 +3620,17 @@ function renderExpensesSection(rangeInfo, expSummary, isAdmin, filterToOpenTurn 
 
   const activeRecurringList = ((state.expensesData && state.expensesData.recurring) || []).filter((r) => r.active);
 
-  // Barra informativa compacta (sin duplicar filas ni tarjetas) para que quede clarísimo qué gastos son automáticos diarios
+  // Barra informativa compacta (color morado distintivo para gastos automáticos diarios)
+  recBar.classList.toggle('has-recurring', activeRecurringList.length > 0);
   if (activeRecurringList.length === 0) {
     recBar.innerHTML = `<div style="font-size:0.82rem; color:var(--text-muted);">No hay gastos automáticos diarios configurados (ej. Sueldo del tendero). Puedes agregar uno con "+ Nuevo Gasto".</div>`;
   } else {
     const namesSummary = activeRecurringList
-      .map((r) => `<strong>${escapeHtml(r.concept)}</strong> (${formatMoney(r.amount)}/día)`)
+      .map((r) => `<strong style="color:#f5d0fe;">${escapeHtml(r.concept)}</strong> (${formatMoney(r.amount)}/día)`)
       .join(' • ');
     recBar.innerHTML = `
-      <div style="font-size:0.82rem; color:#bfdbfe; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
-        <span>🔄 <strong>Automáticos diarios activos (${activeRecurringList.length}):</strong> ${namesSummary} — <em>Se aplican solos cada día, no necesitas volver a capturarlos.</em></span>
+      <div style="font-size:0.82rem; color:#f3e8ff; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
+        <span>🔄 <strong style="color:#e9d5ff;">Automáticos diarios activos (${activeRecurringList.length}):</strong> ${namesSummary} — <em style="color:#d8b4fe;">Se aplican solos cada día, no necesitas volver a capturarlos.</em></span>
       </div>
     `;
   }
@@ -3645,8 +3646,8 @@ function renderExpensesSection(rangeInfo, expSummary, isAdmin, filterToOpenTurn 
     .map((e) => {
       const catLabel = e.category === 'estacionamiento' ? '🚗 Estacionamiento' : '🍿 Snack';
       const typeTag = e.is_recurring
-        ? `<span class="sale-badge tarjeta">🔄 Automático diario</span>`
-        : `<span class="sale-badge transferencia">🛒 Puntual</span>`;
+        ? `<span class="exp-type-badge recurring">🔄 Automático diario</span>`
+        : `<span class="exp-type-badge punctual">🛒 Puntual</span>`;
       const cutTag = e.cut_id
         ? `<span class="sale-badge efectivo" style="margin-left:4px;">🔒 Corte #${e.cut_id}</span>`
         : '';
@@ -3679,18 +3680,18 @@ function renderExpensesSection(rangeInfo, expSummary, isAdmin, filterToOpenTurn 
           : '<span style="color:var(--text-muted); font-size:0.78rem;">—</span>';
 
       return `
-        <tr style="${e.is_skipped ? 'opacity:0.55; text-decoration:line-through;' : ''}">
+        <tr class="${e.is_recurring ? 'expense-row-recurring' : ''}" style="${e.is_skipped ? 'opacity:0.55; text-decoration:line-through;' : ''}">
           <td>
             <strong>📅 ${escapeHtml(e.expense_date)}</strong>
             <div style="margin-top:3px; display:flex; flex-wrap:wrap; gap:3px;">${typeTag}${cutTag}</div>
           </td>
           <td>
-            <strong>${escapeHtml(e.concept)}</strong>
-            ${e.is_recurring ? `<div style="font-size:0.74rem; color:var(--text-muted);">Se cobra automático cada día (activo desde ${escapeHtml(e.start_date || e.expense_date)})</div>` : ''}
+            <strong style="${e.is_recurring ? 'color:#f3e8ff;' : ''}">${escapeHtml(e.concept)}</strong>
+            ${e.is_recurring ? `<div style="font-size:0.74rem; color:#d8b4fe;">🔄 Recurrente automático cada día (activo desde ${escapeHtml(e.start_date || e.expense_date)})</div>` : ''}
           </td>
           <td><span class="exp-cat-badge ${e.category}">${catLabel}</span></td>
-          <td>${escapeHtml(e.cashier_name)}</td>
-          <td><strong style="color:${e.is_skipped ? 'var(--text-muted)' : '#fca5a5'};">${e.is_skipped ? '$0.00 (Omitido)' : `-${formatMoney(e.amount)}`}</strong></td>
+          <td style="${e.is_recurring ? 'color:#d8b4fe; font-weight:600;' : ''}">${escapeHtml(e.cashier_name)}</td>
+          <td><strong style="color:${e.is_skipped ? 'var(--text-muted)' : e.is_recurring ? '#e879f9' : '#fca5a5'};">${e.is_skipped ? '$0.00 (Omitido)' : `-${formatMoney(e.amount)}`}</strong></td>
           <td>${actionHtml}</td>
         </tr>
       `;

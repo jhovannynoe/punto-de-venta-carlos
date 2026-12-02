@@ -7,7 +7,7 @@
   <title>Punto de Venta Carlos | Web & APK</title>
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="styles.css?v=17" />
+  <link rel="stylesheet" href="styles.css?v=18" />
 </head>
 <body>
   <!-- PANTALLA DE ACCESO (LOGIN POR CAJERO / ADMIN) -->
@@ -871,7 +871,7 @@
         <button class="modal-close" data-close="modal-expense">✕</button>
       </div>
       <form id="form-expense" class="modal-body">
-        <div id="expense-active-recurring-notice" class="hidden" style="background:rgba(59,130,246,0.12); border:1px solid rgba(59,130,246,0.35); border-radius:10px; padding:0.65rem 0.85rem; margin-bottom:0.85rem; font-size:0.82rem; color:#bfdbfe; line-height:1.4;"></div>
+        <div id="expense-active-recurring-notice" class="hidden" style="background:rgba(168,85,247,0.16); border:1px solid rgba(192,132,252,0.45); border-left:4px solid #a855f7; border-radius:10px; padding:0.65rem 0.85rem; margin-bottom:0.85rem; font-size:0.82rem; color:#f3e8ff; line-height:1.4;"></div>
         <div class="form-group">
           <label class="field-label" for="expense-type">1. Tipo de Gasto *</label>
           <select id="expense-type" class="input">
@@ -948,11 +948,11 @@
           window.location.reload();
         }
       });
-      navigator.serviceWorker.register('/sw.js?v=17').then((reg) => {
+      navigator.serviceWorker.register('/sw.js?v=18').then((reg) => {
         reg.update().catch(() => {});
       }).catch(() => {});
     }
   </script>
-  <script src="app.js?v=17" type="module"></script>
+  <script src="app.js?v=18" type="module"></script>
 </body>
 </html>

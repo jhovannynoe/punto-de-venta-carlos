@@ -1,9 +1,9 @@
-const CACHE_NAME = 'pos-carlos-instant-v17';
+const CACHE_NAME = 'pos-carlos-instant-v18';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
-  '/styles.css?v=17',
-  '/app.js?v=17',
+  '/styles.css?v=18',
+  '/app.js?v=18',
   '/manifest.json',
   '/icon.svg',
 ];
