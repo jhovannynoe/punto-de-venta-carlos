@@ -190,9 +190,11 @@ export async function initDatabase() {
       category TEXT NOT NULL DEFAULT 'estacionamiento',
       amount NUMERIC(10, 2) NOT NULL DEFAULT 0,
       active BOOLEAN NOT NULL DEFAULT TRUE,
+      end_date DATE DEFAULT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `);
+  await query(`ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS end_date DATE DEFAULT NULL;`);
 
   await query(`
     CREATE TABLE IF NOT EXISTS recurring_expense_skips (
@@ -202,6 +204,17 @@ export async function initDatabase() {
       skipped_by TEXT DEFAULT 'General',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       UNIQUE(recurring_id, skip_date)
+    );
+  `);
+
+  await query(`
+    CREATE TABLE IF NOT EXISTS recurring_expense_cuts (
+      id SERIAL PRIMARY KEY,
+      recurring_id INTEGER NOT NULL REFERENCES recurring_expenses(id) ON DELETE CASCADE,
+      applied_date DATE NOT NULL,
+      cut_id INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE(recurring_id, applied_date)
     );
   `);
 

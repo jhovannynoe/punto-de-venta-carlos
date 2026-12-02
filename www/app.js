@@ -261,9 +261,11 @@ async function ensureNeonSchemaDirect() {
       category TEXT NOT NULL DEFAULT 'estacionamiento',
       amount NUMERIC(10, 2) NOT NULL DEFAULT 0,
       active BOOLEAN NOT NULL DEFAULT TRUE,
+      end_date DATE DEFAULT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `);
+  await neonQuery(`ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS end_date DATE DEFAULT NULL;`);
 
   await neonQuery(`
     CREATE TABLE IF NOT EXISTS recurring_expense_skips (
@@ -273,6 +275,17 @@ async function ensureNeonSchemaDirect() {
       skipped_by TEXT DEFAULT 'General',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       UNIQUE(recurring_id, skip_date)
+    );
+  `);
+
+  await neonQuery(`
+    CREATE TABLE IF NOT EXISTS recurring_expense_cuts (
+      id SERIAL PRIMARY KEY,
+      recurring_id INTEGER NOT NULL REFERENCES recurring_expenses(id) ON DELETE CASCADE,
+      applied_date DATE NOT NULL,
+      cut_id INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE(recurring_id, applied_date)
     );
   `);
 
@@ -1443,6 +1456,10 @@ const DataService = {
       const saleIds = Array.isArray(payload.sale_ids)
         ? payload.sale_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0)
         : [];
+      const expenseIds = Array.isArray(payload.expense_ids)
+        ? payload.expense_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+        : [];
+      const recurringApplied = Array.isArray(payload.recurring_applied) ? payload.recurring_applied : [];
 
       const rows = await neonQuery(
         `INSERT INTO cash_cuts (
@@ -1484,6 +1501,21 @@ const DataService = {
       if (saleIds.length > 0) {
         await neonQuery('UPDATE sales SET cut_id = $1 WHERE id = ANY($2::int[])', [cut.id, saleIds]);
       }
+      if (expenseIds.length > 0) {
+        await neonQuery('UPDATE expenses SET cut_id = $1 WHERE id = ANY($2::int[])', [cut.id, expenseIds]);
+      }
+      for (const ra of recurringApplied) {
+        const rId = Number(ra && ra.recurring_id);
+        const rDate = String((ra && ra.date) || '').slice(0, 10);
+        if (rId > 0 && rDate) {
+          await neonQuery(
+            `INSERT INTO recurring_expense_cuts (recurring_id, applied_date, cut_id)
+             VALUES ($1, $2::date, $3)
+             ON CONFLICT (recurring_id, applied_date) DO UPDATE SET cut_id = EXCLUDED.cut_id`,
+            [rId, rDate, cut.id]
+          );
+        }
+      }
       return cut;
     } catch {
       const localCut = {
@@ -1502,7 +1534,7 @@ const DataService = {
   async getExpensesData(startDateStr, endDateStr) {
     const startParam = startDateStr || getTodayLocalISO();
     const endParam = endDateStr || startParam;
-    const fallback = OfflineStore.get(OfflineStore.KEYS.EXPENSES, { punctual: [], recurring: [], skips: [] });
+    const fallback = OfflineStore.get(OfflineStore.KEYS.EXPENSES, { punctual: [], recurring: [], skips: [], recurring_cuts: [] });
     try {
       if (!this.useDirectNeon) {
         try {
@@ -1517,7 +1549,7 @@ const DataService = {
           // Fallback a Neon Directo
         }
       }
-      const [punctual, recurring, skips] = await Promise.all([
+      const [punctual, recurring, skips, recurringCuts] = await Promise.all([
         neonQuery(
           `SELECT id, concept, category, amount::float AS amount,
                   expense_date::text AS expense_date, cashier_id, cashier_name, cut_id, created_at
@@ -1528,9 +1560,10 @@ const DataService = {
         ),
         neonQuery(
           `SELECT id, concept, category, amount::float AS amount, active,
-                  (created_at AT TIME ZONE 'America/Mexico_City')::date::text AS start_date, created_at
+                  (created_at AT TIME ZONE 'America/Mexico_City')::date::text AS start_date,
+                  end_date::text AS end_date, created_at
            FROM recurring_expenses
-           WHERE active = TRUE
+           WHERE active = TRUE OR end_date IS NOT NULL
            ORDER BY id ASC`
         ),
         neonQuery(
@@ -1539,8 +1572,14 @@ const DataService = {
            WHERE skip_date >= $1::date AND skip_date <= $2::date`,
           [startParam, endParam]
         ),
+        neonQuery(
+          `SELECT id, recurring_id, applied_date::text AS applied_date, cut_id
+           FROM recurring_expense_cuts
+           WHERE applied_date >= $1::date AND applied_date <= $2::date`,
+          [startParam, endParam]
+        ).catch(() => []),
       ]);
-      const data = { punctual, recurring, skips };
+      const data = { punctual, recurring, skips, recurring_cuts: recurringCuts };
       OfflineStore.set(OfflineStore.KEYS.EXPENSES, data);
       return data;
     } catch {
@@ -1664,7 +1703,17 @@ const DataService = {
         // Fallback inmediato a Neon Directo
       }
     }
-    await neonQuery('UPDATE recurring_expenses SET active = FALSE WHERE id = $1', [Number(id)]);
+    await neonQuery(
+      `UPDATE recurring_expenses
+       SET active = FALSE,
+           end_date = CASE
+             WHEN (created_at AT TIME ZONE 'America/Mexico_City')::date < (NOW() AT TIME ZONE 'America/Mexico_City')::date
+             THEN ((NOW() AT TIME ZONE 'America/Mexico_City')::date - INTERVAL '1 day')::date
+             ELSE NULL
+           END
+       WHERE id = $1`,
+      [Number(id)]
+    );
     return true;
   },
 };
@@ -2789,30 +2838,43 @@ function getCalendarDaysInRange(startDateStr, endDateStr) {
   return days;
 }
 
-function computeExpensesForDateRange(startDateStr, endDateStr) {
-  const expData = state.expensesData || { punctual: [], recurring: [], skips: [] };
+function computeExpensesForDateRange(startDateStr, endDateStr, options = {}) {
+  const onlyOpenTurn = Boolean(options && options.onlyOpenTurn);
+  const expData = state.expensesData || { punctual: [], recurring: [], skips: [], recurring_cuts: [] };
   const punctualList = expData.punctual || [];
   const recurringList = expData.recurring || [];
   const skipsList = expData.skips || [];
+  const recurringCutsList = expData.recurring_cuts || [];
 
   const skipSet = new Set(skipsList.map((sk) => `${sk.recurring_id}_${sk.skip_date.slice(0, 10)}`));
+  const recCutMap = new Map(
+    recurringCutsList.map((rc) => [`${rc.recurring_id}_${rc.applied_date.slice(0, 10)}`, rc.cut_id])
+  );
   const days = getCalendarDaysInRange(startDateStr, endDateStr);
 
   const effectiveEntries = [];
+  const openPunctualIds = [];
+  const openRecurringApplied = [];
   let snackTotal = 0;
   let parkingTotal = 0;
   let snackCount = 0;
   let parkingCount = 0;
 
-  // 1. Expandir gastos recurrentes por cada día del rango (excepto días quitados/omitidos)
+  // 1. Expandir gastos recurrentes por cada día del rango (respetando start_date, end_date, días omitidos y cortes cerrados)
   for (const rec of recurringList) {
-    if (!rec.active) continue;
+    if (!rec.active && !rec.end_date) continue;
     const recStart = (rec.start_date || startDateStr).slice(0, 10);
+    const recEnd = rec.end_date ? rec.end_date.slice(0, 10) : null;
     const cat = rec.category === 'estacionamiento' ? 'estacionamiento' : 'snack';
     const amt = Number(rec.amount || 0);
 
     for (const dayStr of days) {
       if (dayStr < recStart) continue;
+      if (recEnd && dayStr > recEnd) continue;
+
+      const cutId = recCutMap.get(`${rec.id}_${dayStr}`) || null;
+      if (onlyOpenTurn && cutId) continue;
+
       const isSkipped = skipSet.has(`${rec.id}_${dayStr}`);
       if (!isSkipped) {
         if (cat === 'snack') {
@@ -2821,6 +2883,9 @@ function computeExpensesForDateRange(startDateStr, endDateStr) {
         } else {
           parkingTotal += amt;
           parkingCount++;
+        }
+        if (!cutId) {
+          openRecurringApplied.push({ recurring_id: Number(rec.id), date: dayStr });
         }
       }
       effectiveEntries.push({
@@ -2833,8 +2898,11 @@ function computeExpensesForDateRange(startDateStr, endDateStr) {
         amount: isSkipped ? 0 : amt,
         original_amount: amt,
         is_skipped: isSkipped,
+        is_active_template: Boolean(rec.active),
+        start_date: recStart,
+        cut_id: cutId,
         expense_date: dayStr,
-        cashier_name: '🔄 Recurrente Diario',
+        cashier_name: '🔄 Automático diario',
       });
     }
   }
@@ -2843,6 +2911,9 @@ function computeExpensesForDateRange(startDateStr, endDateStr) {
   for (const p of punctualList) {
     const dayStr = (p.expense_date || startDateStr).slice(0, 10);
     if (dayStr < startDateStr || dayStr > endDateStr) continue;
+    const cutId = p.cut_id || null;
+    if (onlyOpenTurn && cutId) continue;
+
     const cat = p.category === 'estacionamiento' ? 'estacionamiento' : 'snack';
     const amt = Number(p.amount || 0);
     if (cat === 'snack') {
@@ -2851,6 +2922,9 @@ function computeExpensesForDateRange(startDateStr, endDateStr) {
     } else {
       parkingTotal += amt;
       parkingCount++;
+    }
+    if (!cutId) {
+      openPunctualIds.push(Number(p.id));
     }
     effectiveEntries.push({
       uid: `punc-${p.id}`,
@@ -2861,6 +2935,7 @@ function computeExpensesForDateRange(startDateStr, endDateStr) {
       amount: amt,
       original_amount: amt,
       is_skipped: false,
+      cut_id: cutId,
       expense_date: dayStr,
       cashier_name: p.cashier_name || 'General',
     });
@@ -2875,6 +2950,8 @@ function computeExpensesForDateRange(startDateStr, endDateStr) {
     snackCount,
     parkingCount,
     entries: effectiveEntries,
+    openPunctualIds,
+    openRecurringApplied,
     skipSet,
   };
 }
@@ -2942,8 +3019,10 @@ function renderSalesHistory() {
     0
   );
 
-  // Calcular gastos del periodo y Dinero Libre (Dinero en Caja - Gastos Snack - Gastos Estacionamiento)
-  const expSummary = computeExpensesForDateRange(rangeInfo.startDate, rangeInfo.endDate);
+  // Calcular gastos del periodo y Dinero Libre (si estamos en Turno Activo tras cerrar corte, solo contar gastos aún abiertos)
+  const expSummary = computeExpensesForDateRange(rangeInfo.startDate, rangeInfo.endDate, {
+    onlyOpenTurn: filterToOpenTurn,
+  });
   const freeMoneyTotal = netSales - expSummary.totalExpenses;
   const freeCashHand = cashSalesNet - expSummary.totalExpenses;
 
@@ -2980,7 +3059,7 @@ function renderSalesHistory() {
     kpiFreeCashEl.style.color = freeCashHand < 0 ? '#fca5a5' : '#93c5fd';
   }
 
-  renderExpensesSection(rangeInfo, expSummary, isAdmin);
+  renderExpensesSection(rangeInfo, expSummary, isAdmin, filterToOpenTurn);
 
   // Renderizar tabla de Cortes Cerrados en el periodo
   const closedCutsBox = document.getElementById('closed-cuts-box');
@@ -3534,81 +3613,31 @@ function showSaleTicketModal(sale) {
   document.getElementById('modal-receipt').classList.remove('hidden');
 }
 
-function renderExpensesSection(rangeInfo, expSummary, isAdmin) {
+function renderExpensesSection(rangeInfo, expSummary, isAdmin, filterToOpenTurn = false) {
   const recBar = document.getElementById('recurring-expenses-bar');
   const tbody = document.getElementById('expenses-table-tbody');
   if (!recBar || !tbody) return;
 
-  const recurringList = (state.expensesData && state.expensesData.recurring) || [];
-  const activeDayStr = rangeInfo.startDate;
+  const activeRecurringList = ((state.expensesData && state.expensesData.recurring) || []).filter((r) => r.active);
 
-  if (recurringList.length === 0) {
-    recBar.innerHTML = `<div style="font-size:0.82rem; color:var(--text-muted);">No hay gastos diarios recurrentes configurados (Ej. Sueldo del tendero). Puedes agregar uno con "+ Nuevo Gasto".</div>`;
+  // Barra informativa compacta (sin duplicar filas ni tarjetas) para que quede clarísimo qué gastos son automáticos diarios
+  if (activeRecurringList.length === 0) {
+    recBar.innerHTML = `<div style="font-size:0.82rem; color:var(--text-muted);">No hay gastos automáticos diarios configurados (ej. Sueldo del tendero). Puedes agregar uno con "+ Nuevo Gasto".</div>`;
   } else {
-    recBar.innerHTML = recurringList
-      .map((rec) => {
-        const catLabel = rec.category === 'estacionamiento' ? '🚗 Estacionamiento' : '🍿 Snack';
-        const isSkippedOnActiveDay = expSummary.skipSet.has(`${rec.id}_${activeDayStr}`);
-        const dayActionBtn = !rangeInfo.isMultiDay
-          ? `<button type="button" class="btn btn-sm ${isSkippedOnActiveDay ? 'btn-primary' : 'btn-secondary'} btn-toggle-rec-skip" data-rec-id="${rec.id}" data-date="${activeDayStr}" data-skip="${!isSkippedOnActiveDay}">
-               ${isSkippedOnActiveDay ? `↩️ Reactivar el ${activeDayStr}` : `🚫 Quitar el ${activeDayStr} (No acudió)`}
-             </button>`
-          : `<span style="font-size:0.76rem; color:var(--text-muted);">Selecciona "Por Día" para quitar un día específico</span>`;
-
-        const adminDelRecBtn = isAdmin
-          ? `<button type="button" class="btn btn-danger btn-sm btn-del-rec-template" data-rec-id="${rec.id}" title="Eliminar gasto recurrente permanentemente (Solo Admin)">🗑️ Eliminar Recurrente</button>`
-          : '';
-
-        return `
-          <div class="recurring-exp-item ${!rangeInfo.isMultiDay && isSkippedOnActiveDay ? 'skipped' : ''}">
-            <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
-              <strong>🔄 ${escapeHtml(rec.concept)}</strong>
-              <span class="exp-cat-badge ${rec.category}">${catLabel}</span>
-              <strong style="color:#fcd34d;">-${formatMoney(rec.amount)} / día</strong>
-              ${
-                !rangeInfo.isMultiDay && isSkippedOnActiveDay
-                  ? `<span class="sale-badge devuelta_parcial">⏸️ OMITIDO ESTE DÍA ($0.00)</span>`
-                  : `<span class="sale-badge efectivo">✅ ACTIVO</span>`
-              }
-            </div>
-            <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
-              ${dayActionBtn}
-              ${adminDelRecBtn}
-            </div>
-          </div>
-        `;
-      })
-      .join('');
-
-    recBar.querySelectorAll('.btn-toggle-rec-skip').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        const recId = Number(btn.dataset.recId);
-        const dateStr = btn.dataset.date;
-        const shouldSkip = btn.dataset.skip === 'true';
-        const userName = state.currentUser ? state.currentUser.name : 'General';
-        await DataService.toggleRecurringExpenseSkip(recId, dateStr, shouldSkip, userName);
-        await loadSales();
-        showToast(shouldSkip ? `🚫 Gasto recurrente quitado para el día ${dateStr}` : `✅ Gasto recurrente reactivado para el día ${dateStr}`);
-      });
-    });
-
-    recBar.querySelectorAll('.btn-del-rec-template').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const recId = Number(btn.dataset.recId);
-        const rec = recurringList.find((r) => Number(r.id) === recId);
-        if (!rec) return;
-        if (!confirm(`¿Eliminar permanentemente el gasto recurrente "${rec.concept}" (${formatMoney(rec.amount)}/día)?`)) return;
-        btn.disabled = true;
-        await DataService.deleteRecurringExpense(recId);
-        await loadSales();
-        showToast(`🗑️ Gasto recurrente "${rec.concept}" eliminado`);
-      });
-    });
+    const namesSummary = activeRecurringList
+      .map((r) => `<strong>${escapeHtml(r.concept)}</strong> (${formatMoney(r.amount)}/día)`)
+      .join(' • ');
+    recBar.innerHTML = `
+      <div style="font-size:0.82rem; color:#bfdbfe; display:flex; align-items:center; justify-content:space-between; gap:0.5rem; flex-wrap:wrap;">
+        <span>🔄 <strong>Automáticos diarios activos (${activeRecurringList.length}):</strong> ${namesSummary} — <em>Se aplican solos cada día, no necesitas volver a capturarlos.</em></span>
+      </div>
+    `;
   }
 
   if (expSummary.entries.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:1.25rem; color:var(--text-muted);">No hay gastos registrados en este periodo.</td></tr>`;
+    tbody.innerHTML = filterToOpenTurn
+      ? `<tr><td colspan="6" style="text-align:center; padding:1.25rem; color:var(--success);">✅ Los gastos de este día ya fueron cerrados en corte (Turno activo en $0.00). Toca <strong>"Ver todo el día"</strong> arriba si deseas consultarlos.</td></tr>`
+      : `<tr><td colspan="6" style="text-align:center; padding:1.25rem; color:var(--text-muted);">No hay gastos registrados en este periodo.</td></tr>`;
     return;
   }
 
@@ -3616,28 +3645,49 @@ function renderExpensesSection(rangeInfo, expSummary, isAdmin) {
     .map((e) => {
       const catLabel = e.category === 'estacionamiento' ? '🚗 Estacionamiento' : '🍿 Snack';
       const typeTag = e.is_recurring
-        ? `<span class="sale-badge tarjeta">🔄 Recurrente</span>`
+        ? `<span class="sale-badge tarjeta">🔄 Automático diario</span>`
         : `<span class="sale-badge transferencia">🛒 Puntual</span>`;
+      const cutTag = e.cut_id
+        ? `<span class="sale-badge efectivo" style="margin-left:4px;">🔒 Corte #${e.cut_id}</span>`
+        : '';
 
-      let actionHtml = '<span style="color:var(--text-muted); font-size:0.78rem;">—</span>';
-      if (e.is_recurring) {
-        actionHtml = `
+      const actionBtns = [];
+      if (e.is_recurring && !e.cut_id) {
+        actionBtns.push(`
           <button type="button" class="btn btn-sm ${e.is_skipped ? 'btn-primary' : 'btn-secondary'} btn-row-rec-skip" data-rec-id="${e.recurring_id}" data-date="${e.expense_date}" data-skip="${!e.is_skipped}">
-            ${e.is_skipped ? '↩️ Reactivar día' : '🚫 Quitar este día'}
+            ${e.is_skipped ? '↩️ Reactivar día' : '🚫 Quitar hoy'}
           </button>
-        `;
-      } else if (isAdmin) {
-        actionHtml = `
+        `);
+      }
+      if (isAdmin && e.is_recurring && e.is_active_template) {
+        actionBtns.push(`
+          <button type="button" class="btn btn-danger btn-sm btn-del-rec-template" data-rec-id="${e.recurring_id}" title="Dejar de aplicar este gasto automático desde hoy (conserva historial de días pasados)">
+            🗑️ Eliminar
+          </button>
+        `);
+      } else if (isAdmin && !e.is_recurring) {
+        actionBtns.push(`
           <button type="button" class="btn btn-danger btn-sm btn-del-punctual-exp" data-exp-id="${e.id}" title="Eliminar gasto (Solo Admin)">
             🗑️ Eliminar
           </button>
-        `;
+        `);
       }
+
+      const actionHtml =
+        actionBtns.length > 0
+          ? `<div style="display:flex; gap:0.35rem; flex-wrap:wrap;">${actionBtns.join('')}</div>`
+          : '<span style="color:var(--text-muted); font-size:0.78rem;">—</span>';
 
       return `
         <tr style="${e.is_skipped ? 'opacity:0.55; text-decoration:line-through;' : ''}">
-          <td><strong>📅 ${escapeHtml(e.expense_date)}</strong><div style="margin-top:3px;">${typeTag}</div></td>
-          <td><strong>${escapeHtml(e.concept)}</strong></td>
+          <td>
+            <strong>📅 ${escapeHtml(e.expense_date)}</strong>
+            <div style="margin-top:3px; display:flex; flex-wrap:wrap; gap:3px;">${typeTag}${cutTag}</div>
+          </td>
+          <td>
+            <strong>${escapeHtml(e.concept)}</strong>
+            ${e.is_recurring ? `<div style="font-size:0.74rem; color:var(--text-muted);">Se cobra automático cada día (activo desde ${escapeHtml(e.start_date || e.expense_date)})</div>` : ''}
+          </td>
           <td><span class="exp-cat-badge ${e.category}">${catLabel}</span></td>
           <td>${escapeHtml(e.cashier_name)}</td>
           <td><strong style="color:${e.is_skipped ? 'var(--text-muted)' : '#fca5a5'};">${e.is_skipped ? '$0.00 (Omitido)' : `-${formatMoney(e.amount)}`}</strong></td>
@@ -3656,7 +3706,27 @@ function renderExpensesSection(rangeInfo, expSummary, isAdmin) {
       const userName = state.currentUser ? state.currentUser.name : 'General';
       await DataService.toggleRecurringExpenseSkip(recId, dateStr, shouldSkip, userName);
       await loadSales();
-      showToast(shouldSkip ? `🚫 Gasto recurrente quitado el ${dateStr}` : `✅ Gasto recurrente reactivado el ${dateStr}`);
+      showToast(shouldSkip ? `🚫 Gasto automático quitado solo el ${dateStr}` : `✅ Gasto automático reactivado el ${dateStr}`);
+    });
+  });
+
+  tbody.querySelectorAll('.btn-del-rec-template').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const recId = Number(btn.dataset.recId);
+      const rec = activeRecurringList.find((r) => Number(r.id) === recId);
+      if (!rec) return;
+      if (
+        !confirm(
+          `¿Desactivar el gasto automático "${rec.concept}" (${formatMoney(rec.amount)}/día) a partir de hoy?\n\n` +
+          `Los cortes de días anteriores conservarán su historial intacto.`
+        )
+      ) {
+        return;
+      }
+      btn.disabled = true;
+      await DataService.deleteRecurringExpense(recId);
+      await loadSales();
+      showToast(`🗑️ Gasto automático "${rec.concept}" desactivado desde hoy`);
     });
   });
 
@@ -3822,7 +3892,9 @@ function getOpenShiftSummary() {
     .filter((s) => s.payment_method === 'transferencia')
     .reduce((sum, s) => sum + Math.max(0, Number(s.total) - Number(s.refunded_total || 0)), 0);
 
-  const expSummary = computeExpensesForDateRange(rangeInfo.startDate, rangeInfo.endDate);
+  const expSummary = computeExpensesForDateRange(rangeInfo.startDate, rangeInfo.endDate, {
+    onlyOpenTurn: true,
+  });
   const expensesSnack = expSummary.snackTotal;
   const expensesParking = expSummary.parkingTotal;
   const expensesTotal = expSummary.totalExpenses;
@@ -3832,6 +3904,8 @@ function getOpenShiftSummary() {
   return {
     openSales,
     saleIds: openSales.map((s) => Number(s.id)).filter((id) => Number.isInteger(id) && id > 0),
+    expenseIds: expSummary.openPunctualIds || [],
+    recurringApplied: expSummary.openRecurringApplied || [],
     salesCount: openSales.length,
     grossSales,
     refundedTotal,
@@ -4591,6 +4665,21 @@ async function initApp() {
     const rangeInfo = getActiveHistoryDateRange();
     document.getElementById('expense-date').value = rangeInfo.startDate || getTodayLocalISO();
     document.getElementById('expense-date-group').classList.remove('hidden');
+
+    const activeRecs = ((state.expensesData && state.expensesData.recurring) || []).filter((r) => r.active);
+    const noticeEl = document.getElementById('expense-active-recurring-notice');
+    if (noticeEl) {
+      if (activeRecs.length > 0) {
+        const listText = activeRecs
+          .map((r) => `<strong>${escapeHtml(r.concept)}</strong> (${formatMoney(r.amount)}/día)`)
+          .join(', ');
+        noticeEl.innerHTML = `ℹ️ <strong>Ya tienes gasto(s) automático(s) diario(s) activo(s):</strong> ${listText}. Se descuentan solos todos los días, <strong>no necesitas volver a capturarlos</strong>.`;
+        noticeEl.classList.remove('hidden');
+      } else {
+        noticeEl.classList.add('hidden');
+      }
+    }
+
     document.getElementById('modal-expense').classList.remove('hidden');
     setTimeout(() => document.getElementById('expense-concept').focus(), 80);
   }
@@ -4609,10 +4698,21 @@ async function initApp() {
 
   document.querySelectorAll('.btn-expense-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
+      const chipType = btn.dataset.type || 'puntual';
+      if (chipType === 'recurrente') {
+        const activeRecs = ((state.expensesData && state.expensesData.recurring) || []).filter((r) => r.active);
+        const existingSalary = activeRecs.find((r) => /sueldo|tendero/i.test(r.concept || ''));
+        if (existingSalary) {
+          showToast(
+            `ℹ️ Ya tienes activo el gasto automático "${existingSalary.concept}" (${formatMoney(existingSalary.amount)}/día). No necesitas volver a capturarlo.`
+          );
+          return;
+        }
+      }
       document.getElementById('expense-concept').value = btn.dataset.concept || '';
       document.getElementById('expense-category').value = btn.dataset.cat || 'snack';
-      document.getElementById('expense-type').value = btn.dataset.type || 'puntual';
-      document.getElementById('expense-date-group').classList.toggle('hidden', btn.dataset.type === 'recurrente');
+      document.getElementById('expense-type').value = chipType;
+      document.getElementById('expense-date-group').classList.toggle('hidden', chipType === 'recurrente');
       document.getElementById('expense-amount').focus();
     });
   });
@@ -4623,18 +4723,41 @@ async function initApp() {
       e.preventDefault();
       const submitBtn = document.getElementById('btn-save-expense');
       if (submitBtn && submitBtn.disabled) return;
+
+      const expType = document.getElementById('expense-type').value;
+      const cat = document.getElementById('expense-category').value;
+      const concept = document.getElementById('expense-concept').value.trim();
+      const amount = Number(document.getElementById('expense-amount').value || 0);
+      const expDate = document.getElementById('expense-date').value || getTodayLocalISO();
+      if (!concept || amount <= 0) return;
+
+      // Evitar duplicación accidental de gastos recurrentes diarios
+      if (expType === 'recurrente') {
+        const activeRecs = ((state.expensesData && state.expensesData.recurring) || []).filter((r) => r.active);
+        const normConcept = concept.toLowerCase();
+        const similar = activeRecs.find((r) => {
+          const rName = String(r.concept || '').toLowerCase();
+          return (
+            rName === normConcept ||
+            (rName.includes('sueldo') && normConcept.includes('sueldo')) ||
+            (rName.includes('bono') && normConcept.includes('bono'))
+          );
+        });
+        if (similar) {
+          const ok = confirm(
+            `⚠️ Ya tienes activo el gasto automático diario "${similar.concept}" (${formatMoney(similar.amount)}/día).\n\n` +
+            `Los gastos recurrentes se descuentan solos todos los días.\n` +
+            `¿Estás seguro de agregar "${concept}" (${formatMoney(amount)}/día) como un gasto ADICIONAL?`
+          );
+          if (!ok) return;
+        }
+      }
+
       if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.textContent = 'Guardando...';
       }
       try {
-        const expType = document.getElementById('expense-type').value;
-        const cat = document.getElementById('expense-category').value;
-        const concept = document.getElementById('expense-concept').value.trim();
-        const amount = Number(document.getElementById('expense-amount').value || 0);
-        const expDate = document.getElementById('expense-date').value || getTodayLocalISO();
-        if (!concept || amount <= 0) return;
-
         await DataService.saveExpense({
           expense_type: expType,
           category: cat,
@@ -4649,7 +4772,7 @@ async function initApp() {
         await loadSales();
         showToast(
           expType === 'recurrente'
-            ? `🔄 Gasto diario recurrente "${concept}" (-${formatMoney(amount)}/día) activado`
+            ? `🔄 Gasto automático diario "${concept}" (-${formatMoney(amount)}/día) activado`
             : `💸 Gasto "${concept}" (-${formatMoney(amount)}) registrado`
         );
       } catch (err) {
@@ -4759,6 +4882,8 @@ async function initApp() {
           free_money: activeCutDraft.freeMoney,
           note: document.getElementById('close-cut-note').value.trim(),
           sale_ids: activeCutDraft.saleIds,
+          expense_ids: activeCutDraft.expenseIds || [],
+          recurring_applied: activeCutDraft.recurringApplied || [],
         });
 
         state.showAllDaySalesInHistory = false;
